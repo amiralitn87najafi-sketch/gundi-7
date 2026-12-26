@@ -1,0 +1,90 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Pinned on purpose: the code was written against this Flutter line.
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.35.x"
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files
+        run: |
+          flutter --version
+          flutter create --platforms=android --project-name gundiness --org com.amirali /tmp/gen
+          rm -rf android
+          cp -r /tmp/gen/android ./android
+          sed -i 's/android:label="gundiness"/android:label="SCORE HUB"/' android/app/src/main/AndroidManifest.xml
+          # The release manifest has no INTERNET permission by default (online rooms need it)
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' android/app/src/main/AndroidManifest.xml
+          for p in ACCESS_NETWORK_STATE ACCESS_WIFI_STATE CHANGE_WIFI_STATE CHANGE_WIFI_MULTICAST_STATE BLUETOOTH BLUETOOTH_ADMIN BLUETOOTH_ADVERTISE BLUETOOTH_CONNECT BLUETOOTH_SCAN ACCESS_COARSE_LOCATION ACCESS_FINE_LOCATION NEARBY_WIFI_DEVICES; do
+            sed -i "s#<application#<uses-permission android:name=\"android.permission.$p\"/>\n    <application#" android/app/src/main/AndroidManifest.xml
+          done
+          grep -n "INTERNET" android/app/src/main/AndroidManifest.xml
+
+      # Same signing key on every build, so a new APK installs OVER the old one
+      # and keeps the app data (accounts, history).
+      - name: Use fixed signing key
+        run: |
+          mkdir -p ~/.android
+          cp ci/debug.keystore ~/.android/debug.keystore
+
+      - name: Get packages
+        continue-on-error: true
+        run: flutter pub get
+
+      - name: Analyze (informational)
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings || true
+
+      - name: Unit tests
+        continue-on-error: true
+        run: flutter test
+
+      - name: Build APK (with Nearby)
+        id: full
+        continue-on-error: true
+        run: flutter build apk --release --build-number=${{ github.run_number }}
+
+      - name: Build APK (without Nearby, fallback)
+        if: steps.full.outcome == 'failure'
+        run: |
+          bash ci/disable_nearby.sh
+          flutter clean
+          flutter pub get
+          flutter build apk --release --build-number=${{ github.run_number }}
+          echo "SUFFIX=-no-nearby" >> "$GITHUB_ENV"
+
+      - name: Name the APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk SCORE-HUB-build-${{ github.run_number }}${{ env.SUFFIX }}.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SCORE-HUB-apk
+          path: SCORE-HUB-build-${{ github.run_number }}${{ env.SUFFIX }}.apk
+          if-no-files-found: error
+
+      - name: Publish APK as a release (direct download link)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: SCORE HUB build ${{ github.run_number }}
+          files: SCORE-HUB-build-${{ github.run_number }}${{ env.SUFFIX }}.apk
